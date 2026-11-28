@@ -1,3 +1,5 @@
+using System.Net.Security;
+using System.Security.Authentication;
 using InventoryAggregator.Api.Clients;
 using InventoryAggregator.Api.Configuration;
 using InventoryAggregator.Api.Services;
@@ -13,21 +15,23 @@ builder.Services.AddSingleton<IInventoryAggregator, InventoryAggregator.Api.Serv
 
 builder.Services.AddHttpClient<IInventoryApiClient, InventoryApiClient>((sp, client) =>
     {
-        var opts = sp.GetRequiredService<IOptions<InventoryApiOptions>>().Value;
-        if (!string.IsNullOrWhiteSpace(opts.BaseUrl))
+        var options = sp.GetRequiredService<IOptions<InventoryApiOptions>>().Value;
+        client.BaseAddress = new Uri(options.BaseUrl);
+        client.DefaultRequestHeaders.Add("X-Api-Key", options.ApiKey);
+    })
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+    {
+        SslOptions = new SslClientAuthenticationOptions
         {
-            client.BaseAddress = new Uri(opts.BaseUrl.TrimEnd('/') + "/");
-        }
-
-        if (!string.IsNullOrWhiteSpace(opts.ApiKey))
-        {
-            client.DefaultRequestHeaders.Add(opts.ApiKeyHeaderName, opts.ApiKey);
+            AllowRenegotiation = true,
+            EnabledSslProtocols = SslProtocols.Tls12
         }
     })
     .AddStandardResilienceHandler(options =>
     {
-        options.Retry.MaxRetryAttempts = 3;
-        options.Retry.UseJitter = true;
+        options.AttemptTimeout.Timeout = TimeSpan.FromSeconds(30);
+        options.TotalRequestTimeout.Timeout = TimeSpan.FromSeconds(90);
+        options.CircuitBreaker.SamplingDuration = TimeSpan.FromSeconds(60);
     });
 
 var app = builder.Build();
