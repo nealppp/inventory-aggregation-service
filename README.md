@@ -1,73 +1,101 @@
 # Inventory Aggregation Service
 
-A .NET 8 HTTP service that fetches paginated inventory records from the upstream Inventory API, validates dataset completeness and consistency, aggregates available stock by category, and exposes the result via an HTTP GET endpoint.
+A .NET 10 Minimal API service that fetches paginated inventory records from an upstream REST API, validates dataset completeness and consistency, aggregates available stock by category, and exposes the result via `GET /api/inventory/aggregated`.
 
----
+## Prerequisites
 
-## Setup & Configuration
+- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) (`10.0.x`)
 
-### Prerequisites
-- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) or newer
-- Visual Studio Code with the **C# Dev Kit** extension (optional)
+## Configuration
 
-### Configure API Base URL and API Key
-Do not commit your API key to `appsettings.json`. Use **.NET User Secrets** or environment variables:
+The upstream base URL and API key are excluded from source control (`appsettings.json`). Configure both via **.NET User Secrets** from the solution root:
 
 ```bash
-cd src/InventoryAggregator.Api
-dotnet user-secrets set "InventoryApi:BaseUrl" "https://<your-assigned-base-url>"
-dotnet user-secrets set "InventoryApi:ApiKey" "<your-assigned-api-key>"
-# Optional: update if your assignment specifies a different header (e.g., Authorization)
-dotnet user-secrets set "InventoryApi:ApiKeyHeaderName" "X-Api-Key"
+dotnet user-secrets --project src/InventoryAggregator.Api set "InventoryApi:BaseUrl" "<upstream-base-url>"
+dotnet user-secrets --project src/InventoryAggregator.Api set "InventoryApi:ApiKey" "<api-key>"
 ```
 
-Alternatively, pass them via environment variables:
+Alternatively, supply them via environment variables:
+
 ```bash
-export InventoryApi__BaseUrl="https://<your-assigned-base-url>"
-export InventoryApi__ApiKey="<your-assigned-api-key>"
+export InventoryApi__BaseUrl="<upstream-base-url>"
+export InventoryApi__ApiKey="<api-key>"
 ```
-
----
 
 ## Running the Application & Tests
 
-### Run the API
-```bash
-dotnet run --project src/InventoryAggregator.Api
-```
-The service starts on `http://localhost:5080` (when using the VS Code launch profile) or the URL printed in the console.
+Start the service from the solution root:
 
-### Call the Endpoint
+```bash
+dotnet run --project src/InventoryAggregator.Api --urls http://localhost:5080
+```
+
+Query the aggregation endpoint:
+
 ```bash
 curl http://localhost:5080/api/inventory/aggregated
 ```
 
-### Run Unit Tests
+Example response:
+
+```json
+{
+  "categories": [
+    {
+      "category": "Electronics",
+      "totalInventoryValue": 18253.18,
+      "availableRecordCount": 25,
+      "mostRecentlyUpdated": {
+        "id": 1037,
+        "name": "Barcode Scanner MK-1037",
+        "lastUpdated": "2026-09-23T17:05:00+00:00"
+      },
+      "items": [
+        {
+          "id": 1016,
+          "name": "Label Printer MK-1016",
+          "price": 53.74,
+          "quantity": 14,
+          "lastUpdated": "2026-09-20T01:10:00+00:00"
+        }
+      ]
+    }
+  ]
+}
+```
+
+Run the test suite:
+
 ```bash
 dotnet test
 ```
 
----
-
 ## Architecture
 
-The solution is split into two primary layers with strict separation of concerns:
+The solution separates HTTP transport from domain aggregation logic so business rules can be tested in isolation without mocking network plumbing, and upstream resilience policies can evolve independently of domain logic:
+
+```text
+├── src/InventoryAggregator.Api/     # Minimal API host, Polly client, aggregation service
+└── tests/InventoryAggregator.Tests/ # Unit and integration tests
+```
 
 1. **Upstream Client & Resilience (`Clients/InventoryApiClient.cs`):**
-   - Uses `IHttpClientFactory` paired with `Microsoft.Extensions.Http.Resilience` (`AddStandardResilienceHandler`) for exponential backoff with jitter on transient HTTP failures (`5xx`, `408`, `429`, and network timeouts) while failing fast on client/auth errors (`400`, `401`, `403`).
-   - Walks through all pages using `pageSize=25` (the maximum permitted) to minimize round-trips.
-   - Treats `200 OK` responses defensively by verifying pagination metadata consistency across pages, rejecting truncated non-final pages, deduplicating identical records by `id`, flagging conflicting duplicate records, and confirming that the final unique record count matches `totalRecords`.
-   - Translates all upstream transport, protocol, and data-integrity errors into `UpstreamApiException`, which the HTTP layer maps to a `502 Bad Gateway` `ProblemDetails` response.
+   - Registered as a typed client via `IHttpClientFactory` paired with `Microsoft.Extensions.Http.Resilience` (`AddStandardResilienceHandler`) for exponential backoff with jitter on transient HTTP failures (`5xx`, `408`, `429` honoring `Retry-After`, and network timeouts), while failing fast on non-retryable client/auth errors (`400`, `401`, `403`).
+   - Walks through all pages using `pageSize=25` (the maximum permitted) to minimize round-trips rather than stopping after page 1.
+   - Treats `200 OK` responses defensively by verifying page index alignment, checking cross-page `totalPages`/`totalRecords` consistency, rejecting truncated non-final pages, deduplicating identical records by `id`, flagging conflicting duplicate records, and confirming that the final unique record count matches `totalRecords`.
+   - Translates all upstream transport, protocol, and data-integrity errors into `UpstreamApiException`, which `Program.cs` maps to a `502 Bad Gateway` `ProblemDetails` response.
 
 2. **Domain Aggregation (`Services/InventoryAggregator.cs`):**
    - Pure, stateless business logic with zero dependency on HTTP or serialization.
-   - Filters out `quantity == 0` items, groups remaining records by category, computes `totalInventoryValue` (`sum(price * quantity)`), counts available records, identifies the `mostRecentlyUpdated` record, and includes the underlying `items`.
+   - Filters out `quantity <= 0` items, groups remaining records by category, computes `totalInventoryValue`, counts available records, identifies the `mostRecentlyUpdated` record, and returns the sorted category summary.
 
----
+## Documented Judgment Calls & Known Limitations
 
-## Assumptions & Known Limitations
-
-- **Zero-stock categories:** Because records with `quantity == 0` are excluded before grouping, categories whose items all have zero stock are omitted from the response.
+- **Zero-stock categories:** Because records with `quantity <= 0` are excluded before grouping, categories whose items all have zero stock are omitted from the response rather than returned with a `$0.00` total and empty `items` array.
+- **Category normalization & sorting:** Category names are trimmed and grouped case-insensitively (`OrdinalIgnoreCase`), preserving the casing of the first encountered record. Output categories are sorted alphabetically by name, and items within each category are sorted ascending by `id`.
 - **Timestamp tie-breaking:** If multiple records in a category share the exact same `lastUpdated` timestamp, the record with the higher `id` is selected deterministically for `mostRecentlyUpdated`.
-- **Category normalization:** Category names are trimmed and grouped case-insensitively (`OrdinalIgnoreCase`), preserving the casing of the first encountered record.
-- **In-memory buffering & caching:** All records are buffered in memory per request. Because the upstream dataset is static, adding short-lived response caching (`IMemoryCache` or output caching) would reduce upstream load and latency in production.
+- **Decimal precision:** `totalInventoryValue` uses `decimal` arithmetic (`price * quantity`) rounded to 2 decimal places (`MidpointRounding.AwayFromZero`) to prevent binary floating-point drift.
+- **Duplicate IDs across pages:** Identical duplicate records encountered across pagination boundaries are deduplicated and logged as warnings; records sharing an `id` with conflicting field values fail validation with `502 Bad Gateway`.
+- **What I would do differently with more time:**
+  - **Response caching & conditional requests:** All pages are currently fetched and buffered in memory per incoming request. In production, adding short-lived caching (`IMemoryCache` or ASP.NET Core Output Caching) would cut latency and upstream API load.
+  - **Observability & OpenAPI documentation:** Adding OpenTelemetry tracing/metrics around upstream page latency and retry counts, along with Swagger/OpenAPI schema generation (`Microsoft.AspNetCore.OpenApi`), would make the service easier to monitor and consume in production.
